@@ -15,7 +15,9 @@ import { rlog } from './remote-log.js';
 
 const WIDTH = 1024; // VIEW in server/youtube-mirror.js
 const HEIGHT = 576;
-const RETRY_MS = 3000; // wait this long after a failed request
+const RETRY_MS = 3000; // wait this long after a failed frame request
+const CONTROL_RETRY_DELAYS = [500, 1500];
+const CONTROL_RETRY_WINDOW_MS = 30_000;
 
 export function createYoutubeMirror() {
   const canvas = document.createElement('canvas');
@@ -38,6 +40,8 @@ export function createYoutubeMirror() {
   let ready = Promise.resolve(); // settles when the last reset has reached the server
   let resets = 0;
   let lastError = null; // logged once, not every retry
+  let controlGeneration = 0;
+  let controlAbort = null;
 
   async function fetchFrame() {
     const at = resets;
@@ -91,6 +95,49 @@ export function createYoutubeMirror() {
     }).catch(() => {});
   }
 
+  function retryableControlError(error) {
+    return error instanceof TypeError || error?.name === 'AbortError' || error?.retryable === true;
+  }
+
+  function controlRequest(event, generation, controller) {
+    return fetch('/api/youtube/input', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(event),
+      signal: controller.signal,
+    }).then((response) => {
+      if (response.ok) return;
+      const error = new Error(`POST /api/youtube/input: HTTP ${response.status}`);
+      error.retryable = response.status === 429 || response.status >= 500;
+      throw error;
+    }).catch((error) => {
+      if (generation !== controlGeneration || controller.signal.aborted) return false;
+      if (!retryableControlError(error)) return false;
+      throw error;
+    });
+  }
+
+  async function sendControl(event) {
+    const generation = ++controlGeneration;
+    if (controlAbort) controlAbort.abort();
+    const startedAt = performance.now();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (generation !== controlGeneration) return;
+      const controller = new AbortController();
+      controlAbort = controller;
+      try {
+        const succeeded = await controlRequest(event, generation, controller);
+        if (succeeded === false || generation !== controlGeneration) return;
+        return;
+      } catch {
+        if (attempt === 2 || generation !== controlGeneration) return;
+        const delay = CONTROL_RETRY_DELAYS[attempt];
+        if (performance.now() - startedAt + delay >= CONTROL_RETRY_WINDOW_MS) return;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
   return {
     texture,
 
@@ -129,10 +176,10 @@ export function createYoutubeMirror() {
       if (wanted && !on) {
         paused = true;
         playing = false; // until the server reports it playing again
-        send({ type: 'pause' });
+        sendControl({ type: 'pause' });
       } else if (!wanted && on && paused) {
         paused = false;
-        send({ type: 'play' });
+        sendControl({ type: 'play' });
       }
       wanted = on;
       if (wanted && !looping) loop();
